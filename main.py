@@ -12,19 +12,39 @@ from core.cli import CliApp
 
 load_dotenv()
 
-# Anthropic Config
+# # Anthropic Config
+# claude_model = os.getenv("CLAUDE_MODEL", "")
+# anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "")
+
+
+# assert claude_model, "Error: CLAUDE_MODEL cannot be empty. Update .env"
+# assert anthropic_api_key, (
+#     "Error: ANTHROPIC_API_KEY cannot be empty. Update .env"
+# )
+
+# Anthropic / Claude Code bridge config
 claude_model = os.getenv("CLAUDE_MODEL", "")
 anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "")
 
+bridge_enabled = os.getenv("CLAUDE_CODE_BRIDGE_ENABLED", "false").lower() == "true"
+bridge_url = os.getenv("CLAUDE_CODE_BRIDGE_URL", "http://127.0.0.1:8791")
 
 assert claude_model, "Error: CLAUDE_MODEL cannot be empty. Update .env"
-assert anthropic_api_key, (
-    "Error: ANTHROPIC_API_KEY cannot be empty. Update .env"
-)
+
+if bridge_enabled:
+    assert bridge_url, "Error: CLAUDE_CODE_BRIDGE_URL cannot be empty. Update .env"
+else:
+    assert anthropic_api_key, (
+        "Error: ANTHROPIC_API_KEY cannot be empty (or set CLAUDE_CODE_BRIDGE_ENABLED=true). Update .env"
+    )
 
 
 async def main():
-    claude_service = Claude(model=claude_model)
+    # claude_service = Claude(model=claude_model)
+    claude_service = Claude(
+    model=claude_model,
+    bridge_url=bridge_url if bridge_enabled else None,
+)
 
     server_scripts = sys.argv[1:]
     clients = {}
