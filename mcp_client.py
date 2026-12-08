@@ -82,6 +82,14 @@ class MCPClient:
         await self.cleanup()
 
 
+def _text(result: types.CallToolResult) -> str:
+    """Return the text of a tool result, prefixed with "ERROR:" when it failed."""
+    text = "\n".join(
+        c.text for c in result.content if isinstance(c, types.TextContent)
+    )
+    return f"ERROR: {text}" if result.isError else text
+
+
 # For testing
 async def main():
     async with MCPClient(
@@ -91,6 +99,31 @@ async def main():
     ) as client:
         result = await client.list_tools()
         print(result)
+
+        # --- Redmine sprint assistant (T4). Read-only: never creates or updates issues.
+        print("\nTools:", [t.name for t in result])
+
+        print("\nlist_my_issues(status='open', limit=5):")
+        print(_text(await client.call_tool(
+            "list_my_issues", {"status": "open", "limit": 5}
+        )))
+
+        print("\nlist_my_issues(status='maybe') -> expect a clear error:")
+        print(_text(await client.call_tool("list_my_issues", {"status": "maybe"})))
+
+        # Replace 1234 with a real issue id from your Redmine.
+        for uri in ("redmine://projects", "redmine://issues/661487"):
+            print(f"\n{uri}:")
+            try:
+                print(await client.read_resource(uri))
+            except Exception as e:
+                print(f"ERROR: {e}")
+
+        prompts = await client.list_prompts()
+        print("\nPrompts:", [p.name for p in prompts])
+        messages = await client.get_prompt("daily_standup", {})
+        print("\ndaily_standup prompt:")
+        print(messages[0].content.text)
 
 
 if __name__ == "__main__":

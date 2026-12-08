@@ -55,9 +55,18 @@ class CliChat(Chat):
         words = query.split()
         command = words[0].replace("/", "")
 
-        messages = await self.doc_client.get_prompt(
-            command, {"doc_id": words[1]}
-        )
+        # Send the typed value under the prompt's own first argument name
+        # (doc_id for /format, since for /daily_standup); send none if omitted.
+        args = {}
+        if len(words) > 1:
+            prompt = next(
+                (p for p in await self.doc_client.list_prompts() if p.name == command),
+                None,
+            )
+            if prompt and prompt.arguments:
+                args[prompt.arguments[0].name] = words[1]
+
+        messages = await self.doc_client.get_prompt(command, args)
 
         self.messages += convert_prompt_messages_to_message_params(messages)
         return True
