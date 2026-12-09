@@ -178,6 +178,7 @@ def _short_issue(issue: dict) -> dict:
         "done_ratio": issue.get("done_ratio"),
         "due_date": issue.get("due_date"),
         "updated_on": issue.get("updated_on"),
+        "parent_id": (issue.get("parent") or {}).get("id"),
     }
 
 
@@ -201,6 +202,21 @@ def _check_issue_id(issue_id: int) -> int:
 def _resolve_project(project: str | None) -> str | None:
     project = (project or os.getenv("REDMINE_DEFAULT_PROJECT", "")).strip()
     return project or None
+
+
+def _tracker_id(name: str, project_id: int | str) -> int:
+    """Map a tracker name to its id, among the trackers enabled for the project."""
+    trackers = _redmine(
+        "GET", f"/projects/{project_id}.json", params={"include": "trackers"}
+    )["project"].get("trackers", [])
+    wanted = " ".join(name.split()).lower()
+    match = next((t for t in trackers if t["name"].lower() == wanted), None)
+    if not match:
+        valid = ", ".join(t["name"] for t in trackers) or "none"
+        raise ValueError(
+            f"Unknown tracker '{name.strip()}'. Valid trackers for this project: {valid}"
+        )
+    return match["id"]
 
 
 @mcp.tool(
@@ -260,10 +276,48 @@ def create_issue(
     assign_to_me: bool = Field(
         default=True, description="Assign the new issue to the current Redmine user"
     ),
+    tracker: str | None = Field(
+        default=None,
+        description="Tracker name, e.g. 'Story', 'Task' or 'Bug'. "
+        "Uses the project's default tracker if empty.",
+    ),
+    parent_issue_id: int | None = Field(
+        default=None,
+        description="Id of the Story this Task belongs to, e.g. 1234. "
+        "Leave empty to create the issue on its own.",
+    ),
 ):
     subject = (subject or "").strip()
     if not subject:
         raise ValueError("subject must not be empty")
+
+    # A Task under a Story: check everything before creating anything.
+    if parent_issue_id is not None:
+        if isinstance(parent_issue_id, bool) or parent_issue_id < 1:
+            raise ValueError(
+                f"parent_issue_id must be a positive whole number, got {parent_issue_id!r}"
+            )
+        if " ".join((tracker or "").split()).lower() != "task":
+            raise ValueError(
+                "Only a Task can be added under a Story. "
+                "Remove parent_issue_id or use tracker='Task'."
+            )
+        try:
+            parent = _redmine("GET", f"/issues/{parent_issue_id}.json")["issue"]
+        except ValueError as e:
+            if "(404)" in str(e):
+                raise ValueError(f"Parent issue #{parent_issue_id} not found.") from None
+            raise
+        parent_tracker = _name(parent.get("tracker")) or "unknown tracker"
+        if parent_tracker.lower() != "story":
+            raise ValueError(
+                f"Issue #{parent_issue_id} is a {parent_tracker}, not a Story. "
+                "Tasks can only be added under a Story."
+            )
+        if not (project and project.strip()):
+            # Put the Task in the same project as its Story.
+            project = str(parent["project"]["id"])
+
     project = _resolve_project(project)
     if not project:
         raise ValueError(
@@ -274,6 +328,10 @@ def create_issue(
     issue = {"project_id": project_id, "subject": subject, "description": description}
     if assign_to_me:
         issue["assigned_to_id"] = _redmine("GET", "/users/current.json")["user"]["id"]
+    if tracker and tracker.strip():
+        issue["tracker_id"] = _tracker_id(tracker, project_id)
+    if parent_issue_id is not None:
+        issue["parent_issue_id"] = parent_issue_id
 
     created = _redmine("POST", "/issues.json", json={"issue": issue})
     return _short_issue(created["issue"])
@@ -292,9 +350,17 @@ def update_issue(
         default=None, description="Percent done, 0-100 in steps of 10"
     ),
     comment: str | None = Field(default=None, description="Comment to add to the issue"),
+    parent_issue_id: int | None = Field(
+        default=None, description="Id of the Story to move this Task or Bug under."
+    ),
+    remove_parent: bool = Field(
+        default=False, description="Set true to take this issue out of its current Story."
+    ),
 ):
     _check_issue_id(issue_id)
     changes = {}
+    if parent_issue_id is not None and remove_parent:
+        raise ValueError("Use either parent_issue_id or remove_parent, not both.")
 
     if status is not None and status.strip():
         statuses = _redmine("GET", "/issue_statuses.json").get("issue_statuses", [])
@@ -321,11 +387,84 @@ def update_issue(
     if comment is not None and comment.strip():
         changes["notes"] = comment.strip()
 
+    # Moving the issue under a Story, or out of one. Checked before the PUT.
+    parent_asked = parent_issue_id is not None or remove_parent
+    moved = None  # (old parent id, new parent id) when the parent changes
+    if parent_asked:
+        current = _redmine("GET", f"/issues/{issue_id}.json")["issue"]
+        old_parent = (current.get("parent") or {}).get("id")
+
+        if parent_issue_id is not None:
+            if isinstance(parent_issue_id, bool) or parent_issue_id < 1:
+                raise ValueError(
+                    f"parent_issue_id must be a positive whole number, got {parent_issue_id!r}"
+                )
+            if parent_issue_id == issue_id:
+                raise ValueError("An issue can't be its own parent.")
+            tracker = _name(current.get("tracker")) or "unknown tracker"
+            if tracker.lower() not in ("task", "bug"):
+                raise ValueError(
+                    f"Only a Task or Bug can be moved under a Story. "
+                    f"Issue #{issue_id} is a {tracker}."
+                )
+            try:
+                target = _redmine("GET", f"/issues/{parent_issue_id}.json")["issue"]
+            except ValueError as e:
+                if "(404)" in str(e):
+                    raise ValueError(f"Story #{parent_issue_id} not found.") from None
+                raise
+            target_tracker = _name(target.get("tracker")) or "unknown tracker"
+            if target_tracker.lower() != "story":
+                raise ValueError(
+                    f"Issue #{parent_issue_id} is a {target_tracker}, not a Story."
+                )
+            if old_parent != parent_issue_id:  # already under it: nothing to change
+                changes["parent_issue_id"] = parent_issue_id
+                moved = (old_parent, parent_issue_id)
+        else:
+            if old_parent is None:
+                raise ValueError(f"Issue #{issue_id} is not under any Story.")
+            changes["parent_issue_id"] = ""  # an empty value makes Redmine clear it
+            moved = (old_parent, None)
+
     if not changes:
-        raise ValueError("Nothing to update: give a status, done_ratio or comment")
+        if parent_asked:
+            # Only asked to move it under the Story it's already in.
+            return _short_issue(current)
+        raise ValueError(
+            "Nothing to update: give a status, done_ratio, comment, "
+            "parent_issue_id or remove_parent"
+        )
 
     _redmine("PUT", f"/issues/{issue_id}.json", json={"issue": changes})
-    return _short_issue(_redmine("GET", f"/issues/{issue_id}.json")["issue"])
+    result = _short_issue(_redmine("GET", f"/issues/{issue_id}.json")["issue"])
+    if moved:
+        result["moved_from"], result["moved_to"] = moved
+    return result
+
+
+def _activity_id(name: str | None, issue_id: int) -> int | None:
+    """Map an activity name to its id, among the activities enabled in the issue's
+    project. With no name, return None (Redmine then uses its default activity),
+    or raise a clear error listing the choices when Redmine has no default."""
+    name = " ".join((name or "").split())
+    if not name:
+        defaults = _redmine("GET", "/enumerations/time_entry_activities.json").get(
+            "time_entry_activities", []
+        )
+        if any(a.get("is_default") for a in defaults):
+            return None
+    project_id = _redmine("GET", f"/issues/{issue_id}.json")["issue"]["project"]["id"]
+    activities = _redmine(
+        "GET", f"/projects/{project_id}.json", params={"include": "time_entry_activities"}
+    )["project"].get("time_entry_activities", [])
+    valid = ", ".join(a["name"] for a in activities) or "none"
+    if not name:
+        raise ValueError(f"activity is required. Valid activities: {valid}")
+    match = next((a for a in activities if a["name"].lower() == name.lower()), None)
+    if not match:
+        raise ValueError(f"Unknown activity '{name}'. Valid activities: {valid}")
+    return match["id"]
 
 
 @mcp.tool(
@@ -339,24 +478,30 @@ def log_time(
     spent_on: str | None = Field(
         default=None, description="Date the work was done (YYYY-MM-DD). Defaults to today"
     ),
+    activity: str | None = Field(
+        default=None,
+        description="Activity name, e.g. 'Task Analysis', 'R&D' or 'Task Review'. "
+        "Required unless Redmine has a default activity.",
+    ),
 ):
     _check_issue_id(issue_id)
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24:
         raise ValueError(f"hours must be more than 0 and at most 24, got {hours!r}")
     spent_on = _check_date(spent_on, "spent_on") if spent_on else date.today().isoformat()
 
-    entry = _redmine(
-        "POST",
-        "/time_entries.json",
-        json={
-            "time_entry": {
-                "issue_id": issue_id,
-                "hours": hours,
-                "comments": comment,
-                "spent_on": spent_on,
-            }
-        },
-    )["time_entry"]
+    time_entry = {
+        "issue_id": issue_id,
+        "hours": hours,
+        "comments": comment,
+        "spent_on": spent_on,
+    }
+    activity_id = _activity_id(activity, issue_id)
+    if activity_id is not None:
+        time_entry["activity_id"] = activity_id
+
+    entry = _redmine("POST", "/time_entries.json", json={"time_entry": time_entry})[
+        "time_entry"
+    ]
     return {
         "id": entry.get("id"),
         "issue_id": issue_id,
@@ -382,12 +527,18 @@ def redmine_projects() -> list[dict]:
             return projects
 
 
+@mcp.resource("redmine://trackers", mime_type="application/json")
+def redmine_trackers() -> list[dict]:
+    trackers = _redmine("GET", "/trackers.json").get("trackers", [])
+    return [{"id": t.get("id"), "name": t.get("name")} for t in trackers]
+
+
 @mcp.resource("redmine://issues/{issue_id}", mime_type="application/json")
 def redmine_issue(issue_id: str) -> dict:
     if not issue_id.isdigit() or int(issue_id) < 1:
         raise ValueError(f"Issue id must be a positive number, got '{issue_id}'")
     issue = _redmine(
-        "GET", f"/issues/{issue_id}.json", params={"include": "journals"}
+        "GET", f"/issues/{issue_id}.json", params={"include": "journals,children"}
     )["issue"]
     comments = [
         {
@@ -402,7 +553,31 @@ def redmine_issue(issue_id: str) -> dict:
         **_short_issue(issue),
         "description": issue.get("description") or "",
         "last_comments": comments[-5:],
+        "subtasks": _subtasks(issue.get("children", [])),
     }
+
+
+def _subtasks(children: list[dict]) -> list[dict]:
+    """include=children gives id, tracker and subject only, so look up the statuses
+    of all subtasks in one extra request (only when there are subtasks)."""
+    if not children:
+        return []
+    ids = [str(c["id"]) for c in children]
+    found = _redmine(
+        "GET",
+        "/issues.json",
+        params={"issue_id": ",".join(ids), "status_id": "*", "limit": 100},
+    ).get("issues", [])
+    status_by_id = {i["id"]: _name(i.get("status")) for i in found}
+    return [
+        {
+            "id": c.get("id"),
+            "subject": c.get("subject"),
+            "tracker": _name(c.get("tracker")),
+            "status": status_by_id.get(c.get("id")),
+        }
+        for c in children
+    ]
 
 
 @mcp.prompt(
