@@ -20,19 +20,92 @@ It's a Python MCP server and client that run locally, completed in four stages.
 - MCP Inspector
 - Claude
 
-## Getting Started
+## Run Steps
+
+### 1. Prerequisites
+
+- Python 3.10–3.13
+- [uv](https://docs.astral.sh/uv/) (or `pip`)
+- [Claude Code](https://code.claude.com/docs) installed and signed in with your Claude subscription:
+
+  ```bash
+  claude login
+  ```
+
+### 2. Install dependencies
 
 ```bash
-# Create and activate a virtual environment
+uv sync
+```
+
+Or with pip:
+
+```bash
 python3 -m venv venv
 source venv/bin/activate
+pip install anthropic httpx "mcp[cli]" prompt-toolkit python-dotenv
+```
 
-# Install dependencies
-pip install -r requirements.txt
+### 3. Create the `.env` file
 
-# Run the server in the MCP Inspector
-mcp dev server.py
+Create `.env` in the project folder and fill in the values:
 
-# Run the client
-python client.py
+```dotenv
+CLAUDE_MODEL=
+#ANTHROPIC_API_KEY=
+
+# Set to 1 if you're using uv to run the project
+# Set to 0 if you're *not* using uv
+#USE_UV=
+CLAUDE_CODE_BRIDGE_ENABLED=
+CLAUDE_CODE_BRIDGE_URL=
+
+REDMINE_URL=
+REDMINE_API_KEY=
+REDMINE_VERIFY_SSL=
+REDMINE_DEFAULT_PROJECT=
+```
+
+- `CLAUDE_CODE_BRIDGE_ENABLED=true` uses the Claude Code bridge, so no `ANTHROPIC_API_KEY` is needed.
+- `REDMINE_DEFAULT_PROJECT` is the project identifier (the part after `/projects/` in the URL), not the full URL.
+- `.env` is in `.gitignore`. Never commit it or share your API key.
+
+### 4. Start the Claude Code bridge
+
+In its own terminal, and leave it running:
+
+```bash
+cd ../fir-claude-bridge
+./start-bridge.sh
+```
+
+Check it from another terminal:
+
+```bash
+curl http://127.0.0.1:8791/health
+```
+
+### 5. Run the chat app
+
+In a second terminal, in this project folder:
+
+```bash
+uv run main.py
+```
+
+The app starts `mcp_server.py` for you. In the chat:
+
+- Type a question, for example "What are my open Redmine issues?"
+- Type `@` to attach a document or a Redmine resource.
+- Type `/` to run a prompt, for example `/daily_standup`.
+- Press `Ctrl+C` to quit.
+
+### 6. Optional checks
+
+```bash
+# Try the server's tools, resources and prompts in the MCP Inspector
+uv run mcp dev mcp_server.py
+
+# Run the scripted client test (the Redmine part is read-only)
+uv run mcp_client.py
 ```
