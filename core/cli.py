@@ -2,6 +2,7 @@ from typing import List, Optional
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.styles import Style
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
@@ -41,13 +42,26 @@ class UnifiedCompleter(Completer):
         self.prompts = []
         self.prompt_dict = {}
         self.resources = []
+        self.resource_meta = {}
 
     def update_prompts(self, prompts: List):
         self.prompts = prompts
         self.prompt_dict = {prompt.name: prompt for prompt in prompts}
 
-    def update_resources(self, resources: List):
+    def update_resources(self, resources: List, meta: dict | None = None):
         self.resources = resources
+        self.resource_meta = meta or {}
+
+    @staticmethod
+    def _group_of(resource_id: str) -> str | None:
+        """'redmine://issues/661719' -> 'redmine://issues/'; None for top-level
+        items such as 'redmine://projects' or 'plan.md'."""
+        if "://" not in resource_id:
+            return None
+        scheme, path = resource_id.split("://", 1)
+        if "/" not in path:
+            return None
+        return f"{scheme}://{path.split('/', 1)[0]}/"
 
     def get_completions(self, document, complete_event):
         text = document.text
@@ -57,14 +71,43 @@ class UnifiedCompleter(Completer):
             last_at_pos = text_before_cursor.rfind("@")
             prefix = text_before_cursor[last_at_pos + 1 :]
 
+            # Leave out what this line already mentions elsewhere, so an earlier
+            # @redmine://issues/<id> isn't offered again for the next mention.
+            other_text = text_before_cursor[:last_at_pos] + " " + document.text_after_cursor
+            already_mentioned = {
+                word[1:] for word in other_text.split() if word.startswith("@")
+            }
+
+            groups_offered = set()
             for resource_id in self.resources:
-                if resource_id.lower().startswith(prefix.lower()):
-                    yield Completion(
-                        resource_id,
-                        start_position=-len(prefix),
-                        display=resource_id,
-                        display_meta="Resource",
-                    )
+                if resource_id in already_mentioned:
+                    continue
+                if resource_id.lower() == prefix.lower():
+                    continue  # already typed in full
+                if not resource_id.lower().startswith(prefix.lower()):
+                    continue
+
+                # Items one level down, like redmine://issues/661719, are shown as
+                # one "redmine://issues/" entry until that part has been typed.
+                group = self._group_of(resource_id)
+                if group and not prefix.lower().startswith(group.lower()):
+                    if group not in groups_offered:
+                        groups_offered.add(group)
+                        count = sum(1 for r in self.resources if r.startswith(group))
+                        yield Completion(
+                            group,
+                            start_position=-len(prefix),
+                            display=group,
+                            display_meta=f"{count} items, choose to see them",
+                        )
+                    continue
+
+                yield Completion(
+                    resource_id,
+                    start_position=-len(prefix),
+                    display=resource_id,
+                    display_meta=self.resource_meta.get(resource_id, "Resource"),
+                )
             return
 
         if text.startswith("/"):
@@ -176,14 +219,40 @@ class CliApp:
             auto_suggest=self.command_autosuggester,
         )
 
+        # After choosing a group such as "redmine://issues/", open its list right away.
+        def _open_group(buffer):
+            if buffer.complete_state is not None:
+                return  # still moving through the menu
+            before = buffer.document.text_before_cursor
+            at = before.rfind("@")
+            if at != -1 and " " not in before[at:] and before.endswith("/") and "://" in before[at:]:
+                buffer.start_completion(select_first=False)
+
+        self.session.default_buffer.on_text_changed += _open_group
+
+        # Enter on a highlighted group (e.g. "redmine://issues/") opens its list
+        # instead of sending the half-written message.
+        @Condition
+        def _group_highlighted():
+            cs = self.session.default_buffer.complete_state
+            return bool(
+                cs and cs.current_completion and cs.current_completion.text.endswith("/")
+            )
+
+        @self.kb.add("enter", filter=_group_highlighted)
+        def _(event):
+            buffer = event.app.current_buffer
+            buffer.complete_state = None  # keep the chosen text, close the old menu
+            buffer.start_completion(select_first=False)
+
     async def initialize(self):
         await self.refresh_resources()
         await self.refresh_prompts()
 
     async def refresh_resources(self):
         try:
-            self.resources = await self.agent.list_docs_ids()
-            self.completer.update_resources(self.resources)
+            self.resources, meta = await self.agent.list_mentions()
+            self.completer.update_resources(self.resources, meta)
         except Exception as e:
             print(f"Error refreshing resources: {e}")
 

@@ -1,3 +1,4 @@
+import json
 from typing import List, Tuple
 from mcp.types import Prompt, PromptMessage
 from anthropic.types import MessageParam
@@ -32,6 +33,41 @@ class CliChat(Chat):
     ) -> list[PromptMessage]:
         return await self.doc_client.get_prompt(command, {"doc_id": doc_id})
 
+    async def list_mentions(self) -> Tuple[List[str], dict[str, str]]:
+        """Everything @ can complete: document ids, plus the server's other
+        direct resources (e.g. redmine://projects) and my open Redmine issues.
+        Returns (names, descriptions shown next to them)."""
+        names: List[str] = list(await self.list_docs_ids())
+        meta: dict[str, str] = {}
+
+        try:
+            result = await self.doc_client.session().list_resources()
+            for r in result.resources:
+                uri = str(r.uri)
+                if not uri.startswith("docs://"):
+                    names.append(uri)
+                    scheme, _, path = uri.partition("://")
+                    meta[uri] = r.description or f"{scheme.capitalize()} {path}"
+        except Exception:
+            pass
+
+        # My open issues, as redmine://issues/<id>. Skipped quietly when Redmine
+        # isn't configured or can't be reached.
+        try:
+            result = await self.doc_client.call_tool(
+                "list_my_issues", {"status": "open", "limit": 50}
+            )
+            if result and not result.isError:
+                text = "".join(c.text for c in result.content if c.type == "text")
+                for issue in json.loads(text).get("issues", []):
+                    uri = f"redmine://issues/{issue['id']}"
+                    names.append(uri)
+                    meta[uri] = f"#{issue['id']} {issue.get('subject') or ''}"[:60]
+        except Exception:
+            pass
+
+        return names, meta
+
     async def _extract_resources(self, query: str) -> str:
         mentions = [word[1:] for word in query.split() if word.startswith("@")]
 
@@ -43,10 +79,24 @@ class CliChat(Chat):
                 content = await self.get_doc_content(doc_id)
                 mentioned_docs.append((doc_id, content))
 
-        return "".join(
+        attached = "".join(
             f'\n<document id="{doc_id}">\n{content}\n</document>\n'
             for doc_id, content in mentioned_docs
         )
+
+        # Other resources, mentioned by URI: @redmine://projects, @redmine://issues/1234
+        for uri in dict.fromkeys(m for m in mentions if "://" in m):
+            if uri.startswith("docs://"):
+                continue
+            try:
+                content = await self.doc_client.read_resource(uri)
+                if not isinstance(content, str):
+                    content = json.dumps(content, indent=2)
+                attached += f'\n<resource uri="{uri}">\n{content}\n</resource>\n'
+            except Exception as e:
+                attached += f'\n<resource uri="{uri}" error="true">\n{e}\n</resource>\n'
+
+        return attached
 
     async def _process_command(self, query: str) -> bool:
         if not query.startswith("/"):
